@@ -1,10 +1,13 @@
 package com.nouzen.siaprak.siswa.absensi
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.graphics.ImageFormat
 import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.os.Bundle
 import android.util.Log
 import android.view.View
@@ -18,22 +21,35 @@ import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.FirebaseFirestore
 import com.nouzen.siaprak.R
+import com.nouzen.siaprak.utils.BrightnessHelper
+import com.nouzen.siaprak.widget.LivenessOverlayView
 import kotlinx.coroutines.*
+import kotlinx.coroutines.tasks.await
+import java.io.ByteArrayOutputStream
+import java.text.SimpleDateFormat
+import java.util.*
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import androidx.camera.core.ImageProxy
-import java.nio.ByteBuffer
-import kotlinx.coroutines.tasks.await
+import java.util.concurrent.atomic.AtomicBoolean
 
+/**
+ * FaceRecognitionActivity - Realtime face verification for attendance
+ * Supports CHECK_IN and CHECK_OUT modes
+ */
 class FaceRecognitionActivity : AppCompatActivity() {
 
+    enum class AttendanceType {
+        CHECK_IN, CHECK_OUT
+    }
+
     private lateinit var previewView: PreviewView
+    private lateinit var livenessOverlay: LivenessOverlayView
     private lateinit var tvInstruction: TextView
     private lateinit var tvLivenessStatus: TextView
-    private lateinit var btnCapture: MaterialButton
     private lateinit var btnRetry: MaterialButton
     private lateinit var progressBar: ProgressBar
 
@@ -41,22 +57,35 @@ class FaceRecognitionActivity : AppCompatActivity() {
     private lateinit var faceRecognitionManager: FaceRecognitionManager
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var studentId: String
+    private var attendanceType = AttendanceType.CHECK_IN
 
-    private var imageCapture: ImageCapture? = null
-    private var isProcessing = false
+    private var imageAnalysis: ImageAnalysis? = null
+    private val isProcessing = AtomicBoolean(false)
+    private val isVerified = AtomicBoolean(false)
     private val scope = CoroutineScope(Dispatchers.Main + Job())
+    
+    private var lastProcessTime = 0L
+    private val processCooldown = 2000L
 
     companion object {
         private const val REQUEST_CODE_PERMISSIONS = 10
         private val REQUIRED_PERMISSIONS = arrayOf(Manifest.permission.CAMERA)
         private const val TAG = "FaceRecognition"
+        const val EXTRA_ATTENDANCE_TYPE = "attendance_type"
+        const val TYPE_CHECK_IN = "check_in"
+        const val TYPE_CHECK_OUT = "check_out"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_face_recognition)
 
-        // Get student ID from SharedPreferences
+        BrightnessHelper.setMaxBrightness(this)
+
+        // Get attendance type from intent
+        val typeString = intent.getStringExtra(EXTRA_ATTENDANCE_TYPE) ?: TYPE_CHECK_IN
+        attendanceType = if (typeString == TYPE_CHECK_OUT) AttendanceType.CHECK_OUT else AttendanceType.CHECK_IN
+
         val sharedPref = getSharedPreferences("UserPrefs", MODE_PRIVATE)
         studentId = sharedPref.getString("userId", "") ?: ""
 
@@ -67,58 +96,64 @@ class FaceRecognitionActivity : AppCompatActivity() {
         }
 
         initializeViews()
-        // Pass context to FaceRecognitionManager
         faceRecognitionManager = FaceRecognitionManager(this, db)
         cameraExecutor = Executors.newSingleThreadExecutor()
 
         if (allPermissionsGranted()) {
             checkFaceRegistration()
         } else {
-            ActivityCompat.requestPermissions(
-                this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS
-            )
-        }
-
-        btnCapture.setOnClickListener {
-            if (!isProcessing) {
-                captureAndProcessFace()
-            }
+            ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
         }
 
         btnRetry.setOnClickListener {
             resetUI()
-            startCamera()
+            isProcessing.set(false)
+            isVerified.set(false)
         }
     }
 
     private fun initializeViews() {
         previewView = findViewById(R.id.preview_view)
+        livenessOverlay = findViewById(R.id.liveness_overlay)
         tvInstruction = findViewById(R.id.tv_instruction)
         tvLivenessStatus = findViewById(R.id.tv_liveness_status)
-        btnCapture = findViewById(R.id.btn_capture)
         btnRetry = findViewById(R.id.btn_retry)
         progressBar = findViewById(R.id.progress_bar)
 
         btnRetry.visibility = View.GONE
+        progressBar.visibility = View.GONE
+        
+        livenessOverlay.setDirection(LivenessOverlayView.FaceDirection.CENTER)
+        
+        // Set instruction based on attendance type
+        val typeText = if (attendanceType == AttendanceType.CHECK_IN) "Absen Datang" else "Absen Pulang"
+        tvInstruction.text = "$typeText - Arahkan wajah ke kamera"
+        
+        findViewById<View?>(R.id.btn_capture)?.visibility = View.GONE
     }
 
     private fun checkFaceRegistration() {
+        progressBar.visibility = View.VISIBLE
+        tvLivenessStatus.visibility = View.VISIBLE
+        tvLivenessStatus.text = "Memeriksa status pendaftaran..."
+        
         scope.launch {
             try {
                 val isRegistered = withContext(Dispatchers.IO) {
                     faceRecognitionManager.isFaceRegistered(studentId)
                 }
 
-                if (isRegistered) {
-                    tvInstruction.text = "Arahkan wajah ke kamera untuk verifikasi"
-                    btnCapture.text = "Verifikasi Wajah"
-                } else {
-                    tvInstruction.text = "Daftarkan wajah Anda terlebih dahulu"
-                    btnCapture.text = "Daftarkan Wajah"
-                }
+                progressBar.visibility = View.GONE
 
-                startCamera()
+                if (isRegistered) {
+                    tvLivenessStatus.text = "Verifikasi otomatis aktif..."
+                    tvLivenessStatus.setTextColor(getColor(R.color.text_secondary))
+                    startRealtimeCamera()
+                } else {
+                    showRegistrationTutorial()
+                }
             } catch (e: Exception) {
+                progressBar.visibility = View.GONE
                 Toast.makeText(this@FaceRecognitionActivity,
                     "Error: ${e.message}", Toast.LENGTH_SHORT).show()
                 Log.e(TAG, "Error checking face registration", e)
@@ -126,7 +161,30 @@ class FaceRecognitionActivity : AppCompatActivity() {
         }
     }
 
-    private fun startCamera() {
+    private fun showRegistrationTutorial() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("📸 Pendaftaran Wajah Diperlukan")
+            .setMessage("""
+                Untuk menggunakan absensi Face Recognition, Anda perlu mendaftarkan wajah terlebih dahulu.
+                
+                Cara mendaftarkan wajah:
+                1️⃣ Ambil 5 foto wajah dengan ekspresi berbeda
+                2️⃣ Ikuti instruksi di layar
+                3️⃣ Pastikan wajah terlihat jelas
+                
+                Setelah selesai, Anda dapat menggunakan Face Recognition!
+            """.trimIndent())
+            .setPositiveButton("Daftar Sekarang") { _, _ ->
+                val intent = Intent(this, FaceRegistrationActivity::class.java)
+                startActivity(intent)
+                finish()
+            }
+            .setNegativeButton("Batal") { _, _ -> finish() }
+            .setCancelable(false)
+            .show()
+    }
+
+    private fun startRealtimeCamera() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
 
         cameraProviderFuture.addListener({
@@ -135,190 +193,204 @@ class FaceRecognitionActivity : AppCompatActivity() {
 
                 val preview = Preview.Builder()
                     .build()
-                    .also {
-                        it.setSurfaceProvider(previewView.surfaceProvider)
+                    .also { it.setSurfaceProvider(previewView.surfaceProvider) }
+
+                imageAnalysis = ImageAnalysis.Builder()
+                    .setTargetResolution(android.util.Size(640, 480))
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                    .build()
+                    .also { analysis ->
+                        analysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                            processFrame(imageProxy)
+                        }
                     }
 
-                imageCapture = ImageCapture.Builder()
-                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                    .build()
-
-                // Try front camera first, fall back to back camera if not available
                 val cameraSelector = if (hasCamera(cameraProvider, CameraSelector.DEFAULT_FRONT_CAMERA)) {
                     CameraSelector.DEFAULT_FRONT_CAMERA
                 } else {
-                    Log.w(TAG, "Front camera not available, using back camera")
-                    Toast.makeText(this, "Kamera depan tidak tersedia, menggunakan kamera belakang", Toast.LENGTH_SHORT).show()
                     CameraSelector.DEFAULT_BACK_CAMERA
                 }
 
-                // Unbind all use cases before rebinding
                 cameraProvider.unbindAll()
-
-                // Bind use cases to camera
-                cameraProvider.bindToLifecycle(
-                    this, cameraSelector, preview, imageCapture
-                )
+                cameraProvider.bindToLifecycle(this, cameraSelector, preview, imageAnalysis)
 
             } catch (e: Exception) {
-                Log.e(TAG, "Use case binding failed", e)
-                runOnUiThread {
-                    Toast.makeText(
-                        this,
-                        "Gagal membuka kamera: ${e.message}",
-                        Toast.LENGTH_LONG
-                    ).show()
-
-                    // Show error in UI
-                    tvLivenessStatus.visibility = View.VISIBLE
-                    tvLivenessStatus.text = "Kamera tidak tersedia"
-                    tvLivenessStatus.setTextColor(getColor(android.R.color.holo_red_light))
-                    btnCapture.isEnabled = false
-                }
+                Log.e(TAG, "Camera binding failed", e)
+                runOnUiThread { showError("Gagal membuka kamera: ${e.message}") }
             }
-
         }, ContextCompat.getMainExecutor(this))
     }
 
     private fun hasCamera(cameraProvider: ProcessCameraProvider, cameraSelector: CameraSelector): Boolean {
-        return try {
-            cameraProvider.hasCamera(cameraSelector)
-        } catch (e: Exception) {
-            Log.e(TAG, "Error checking camera availability", e)
-            false
-        }
+        return try { cameraProvider.hasCamera(cameraSelector) } catch (e: Exception) { false }
     }
 
-    private fun captureAndProcessFace() {
-        val imageCapture = imageCapture ?: return
+    private fun processFrame(imageProxy: ImageProxy) {
+        if (isVerified.get() || isProcessing.get()) {
+            imageProxy.close()
+            return
+        }
 
-        isProcessing = true
-        showLoading(true)
-        tvLivenessStatus.visibility = View.VISIBLE
-        tvLivenessStatus.text = "Memproses..."
+        val currentTime = System.currentTimeMillis()
+        if (currentTime - lastProcessTime < processCooldown) {
+            imageProxy.close()
+            return
+        }
 
-        imageCapture.takePicture(
-            ContextCompat.getMainExecutor(this),
-            object : ImageCapture.OnImageCapturedCallback() {
-                override fun onCaptureSuccess(imageProxy: ImageProxy) {
-                    val bitmap = imageProxyToBitmap(imageProxy)
-                    imageProxy.close()
+        if (!isProcessing.compareAndSet(false, true)) {
+            imageProxy.close()
+            return
+        }
 
-                    if (bitmap != null) {
-                        processFace(bitmap)
-                    } else {
-                        showError("Gagal mengambil gambar")
+        lastProcessTime = currentTime
+
+        scope.launch {
+            try {
+                runOnUiThread {
+                    progressBar.visibility = View.VISIBLE
+                    tvLivenessStatus.text = "Mendeteksi wajah..."
+                    tvLivenessStatus.setTextColor(getColor(R.color.text_secondary))
+                }
+
+                val bitmap = withContext(Dispatchers.IO) { imageProxyToBitmap(imageProxy) }
+                imageProxy.close()
+
+                if (bitmap == null) {
+                    runOnUiThread {
+                        tvLivenessStatus.text = "Gagal memproses gambar"
+                        progressBar.visibility = View.GONE
                     }
+                    isProcessing.set(false)
+                    return@launch
                 }
 
-                override fun onError(exception: ImageCaptureException) {
-                    showError("Error: ${exception.message}")
-                }
+                processFaceRealtime(bitmap)
+
+            } catch (e: Exception) {
+                Log.e(TAG, "Error processing frame", e)
+                imageProxy.close()
+                runOnUiThread { progressBar.visibility = View.GONE }
+                isProcessing.set(false)
             }
-        )
+        }
     }
 
     private fun imageProxyToBitmap(imageProxy: ImageProxy): Bitmap? {
-        val bitmap = imageProxy.toBitmap()
-        val matrix = Matrix()
-        matrix.postRotate(imageProxy.imageInfo.rotationDegrees.toFloat())
+        return try {
+            val yBuffer = imageProxy.planes[0].buffer
+            val uBuffer = imageProxy.planes[1].buffer
+            val vBuffer = imageProxy.planes[2].buffer
 
-        // Mirror the image for front camera
-        matrix.postScale(-1f, 1f, bitmap.width / 2f, bitmap.height / 2f)
+            val ySize = yBuffer.remaining()
+            val uSize = uBuffer.remaining()
+            val vSize = vBuffer.remaining()
 
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-    }
+            val nv21 = ByteArray(ySize + uSize + vSize)
+            yBuffer.get(nv21, 0, ySize)
+            vBuffer.get(nv21, ySize, vSize)
+            uBuffer.get(nv21, ySize + vSize, uSize)
 
-    private fun processFace(bitmap: Bitmap) {
-        scope.launch {
-            try {
-                tvLivenessStatus.text = "Mendeteksi wajah..."
+            val yuvImage = YuvImage(nv21, ImageFormat.NV21, imageProxy.width, imageProxy.height, null)
+            val out = ByteArrayOutputStream()
+            yuvImage.compressToJpeg(Rect(0, 0, imageProxy.width, imageProxy.height), 90, out)
+            val imageBytes = out.toByteArray()
+            
+            val bitmap = android.graphics.BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size) ?: return null
 
-                // Detect face
-                val face = withContext(Dispatchers.IO) {
-                    faceRecognitionManager.detectFace(bitmap)
-                }
+            val matrix = Matrix()
+            matrix.postRotate(imageProxy.imageInfo.rotationDegrees.toFloat())
+            matrix.postScale(-1f, 1f, bitmap.width / 2f, bitmap.height / 2f)
 
-                if (face == null) {
-                    showError("Wajah tidak terdeteksi. Pastikan wajah Anda terlihat jelas.")
-                    return@launch
-                }
-
-                tvLivenessStatus.text = "Memeriksa liveness..."
-
-                // Check liveness
-                val livenessResult = faceRecognitionManager.checkLiveness(face)
-                tvLivenessStatus.text = livenessResult.message
-
-                if (!livenessResult.isLive) {
-                    showError(livenessResult.message)
-                    return@launch
-                }
-
-                tvLivenessStatus.text = "Mengekstrak fitur wajah..."
-
-                // Extract face features using TFLite model
-                val faceFeatures = withContext(Dispatchers.IO) {
-                    faceRecognitionManager.extractFaceFeatures(face, bitmap)
-                }
-
-                // Check if this is registration or verification
-                val isRegistered = withContext(Dispatchers.IO) {
-                    faceRecognitionManager.isFaceRegistered(studentId)
-                }
-
-                if (isRegistered) {
-                    tvLivenessStatus.text = "Memverifikasi wajah..."
-
-                    // Verify face
-                    val isVerified = withContext(Dispatchers.IO) {
-                        faceRecognitionManager.verifyFace(studentId, faceFeatures)
-                    }
-
-                    if (isVerified) {
-                        tvLivenessStatus.text = "✓ Verifikasi berhasil!"
-                        tvLivenessStatus.setTextColor(getColor(R.color.attendance_present))
-                        recordAttendance()
-                    } else {
-                        showError("Wajah tidak cocok. Silakan coba lagi atau daftar ulang.")
-                    }
-                } else {
-                    tvLivenessStatus.text = "Mendaftarkan wajah..."
-
-                    // Register face
-                    val success = withContext(Dispatchers.IO) {
-                        faceRecognitionManager.registerFace(studentId, faceFeatures)
-                    }
-
-                    if (success) {
-                        tvLivenessStatus.text = "✓ Wajah berhasil didaftarkan!"
-                        tvLivenessStatus.setTextColor(getColor(R.color.attendance_present))
-                        Toast.makeText(this@FaceRecognitionActivity,
-                            "Wajah berhasil didaftarkan. Silakan verifikasi untuk absen.",
-                            Toast.LENGTH_LONG).show()
-
-                        // Update UI for verification
-                        delay(2000)
-                        tvInstruction.text = "Arahkan wajah ke kamera untuk verifikasi"
-                        btnCapture.text = "Verifikasi Wajah"
-                        resetUI()
-                        startCamera()
-                    } else {
-                        showError("Gagal mendaftarkan wajah. Silakan coba lagi.")
-                    }
-                }
-
-            } catch (e: Exception) {
-                Log.e(TAG, "Error processing face", e)
-                showError("Error: ${e.message}")
-            }
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error converting YUV to Bitmap", e)
+            null
         }
     }
 
-    private fun recordAttendance() {
+    private suspend fun processFaceRealtime(bitmap: Bitmap) {
+        try {
+            val face = withContext(Dispatchers.IO) { faceRecognitionManager.detectFace(bitmap) }
+
+            if (face == null) {
+                runOnUiThread {
+                    livenessOverlay.setFaceDetected(false)
+                    livenessOverlay.setDetecting(false)
+                    tvLivenessStatus.text = "Posisikan wajah dalam frame"
+                    progressBar.visibility = View.GONE
+                }
+                isProcessing.set(false)
+                return
+            }
+
+            runOnUiThread {
+                livenessOverlay.setFaceDetected(true)
+                tvLivenessStatus.text = "Memeriksa liveness..."
+            }
+
+            val livenessResult = faceRecognitionManager.checkLiveness(face)
+            if (!livenessResult.isLive) {
+                runOnUiThread {
+                    livenessOverlay.setDetecting(false)
+                    tvLivenessStatus.text = livenessResult.message
+                    tvLivenessStatus.setTextColor(getColor(android.R.color.holo_orange_light))
+                    progressBar.visibility = View.GONE
+                }
+                isProcessing.set(false)
+                return
+            }
+
+            runOnUiThread {
+                livenessOverlay.setDetecting(true)
+                tvLivenessStatus.text = "Memverifikasi wajah..."
+            }
+
+            val faceFeatures = withContext(Dispatchers.IO) {
+                faceRecognitionManager.extractFaceFeatures(face, bitmap)
+            }
+
+            val verifyResult = withContext(Dispatchers.IO) {
+                faceRecognitionManager.verifyFace(studentId, faceFeatures)
+            }
+
+            val accuracyPercent = (verifyResult.similarity * 100).toInt()
+
+            if (verifyResult.isMatch) {
+                isVerified.set(true)
+                runOnUiThread {
+                    livenessOverlay.setSuccess(true)
+                    tvLivenessStatus.text = "✓ Verifikasi berhasil! (${accuracyPercent}%)"
+                    tvLivenessStatus.setTextColor(getColor(R.color.attendance_present))
+                    tvInstruction.text = "Mencatat absensi..."
+                }
+                recordAttendance(verifyResult.similarity)
+            } else {
+                runOnUiThread {
+                    livenessOverlay.setDetecting(false)
+                    tvLivenessStatus.text = "Wajah tidak cocok (${accuracyPercent}%), coba lagi..."
+                    tvLivenessStatus.setTextColor(getColor(android.R.color.holo_orange_light))
+                    progressBar.visibility = View.GONE
+                }
+                isProcessing.set(false)
+            }
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Error in realtime processing", e)
+            runOnUiThread {
+                livenessOverlay.reset()
+                tvLivenessStatus.text = "Error: ${e.message}"
+                tvLivenessStatus.setTextColor(getColor(android.R.color.holo_red_light))
+                progressBar.visibility = View.GONE
+            }
+            isProcessing.set(false)
+        }
+    }
+
+    private fun recordAttendance(accuracy: Float = 0f) {
         scope.launch {
             try {
-                // Get student's DUDI assignment
+                // Get student assignment
                 val assignments = withContext(Dispatchers.IO) {
                     db.collection("studentAssignments")
                         .whereEqualTo("studentId", studentId)
@@ -334,7 +406,7 @@ class FaceRecognitionActivity : AppCompatActivity() {
                 val assignment = assignments.documents[0]
                 val dudiId = assignment.getString("dudiId") ?: return@launch
 
-                // Get DUDI information
+                // Get DUDI data (including time settings)
                 val dudiDoc = withContext(Dispatchers.IO) {
                     db.collection("dudi").document(dudiId).get().await()
                 }
@@ -345,30 +417,140 @@ class FaceRecognitionActivity : AppCompatActivity() {
                 }
 
                 val company = dudiDoc.getString("company") ?: "Tidak diketahui"
-                val location = dudiDoc.getString("location") ?: ""
+                
+                // Get time settings from DUDI (default values if not set)
+                val checkInOnTime = dudiDoc.getString("checkInOnTime") ?: "08:00"
+                val checkOutMinTime = dudiDoc.getString("checkOutMinTime") ?: "15:00"
 
-                // Record attendance
-                val timestamp = Timestamp.now()
-                val attendanceData = hashMapOf(
-                    "studentId" to studentId,
-                    "dudiId" to dudiId,
-                    "dudiName" to company,
-                    "company" to company,
-                    "location" to location,
-                    "timestamp" to timestamp,
-                    "type" to "face_recognition",
-                    "status" to "hadir"
-                )
+                val today = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
+                val currentTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
 
-                withContext(Dispatchers.IO) {
-                    db.collection("attendance").add(attendanceData).await()
+                // Calculate late limit (30 minutes after on-time)
+                val onTimeCalendar = Calendar.getInstance().apply {
+                    val parts = checkInOnTime.split(":")
+                    set(Calendar.HOUR_OF_DAY, parts[0].toInt())
+                    set(Calendar.MINUTE, parts[1].toInt())
+                    add(Calendar.MINUTE, 30) // 30 minutes late limit
+                }
+                val lateLimit = SimpleDateFormat("HH:mm", Locale.getDefault()).format(onTimeCalendar.time)
+
+                // Check existing attendance for today
+                val existingAttendance = withContext(Dispatchers.IO) {
+                    db.collection("attendance")
+                        .whereEqualTo("studentId", studentId)
+                        .whereEqualTo("date", today)
+                        .get()
+                        .await()
                 }
 
-                Toast.makeText(this@FaceRecognitionActivity,
-                    "Absensi berhasil dicatat!", Toast.LENGTH_SHORT).show()
+                val accuracyPercent = (accuracy * 100).toInt()
 
-                delay(1500)
-                finish()
+                if (attendanceType == AttendanceType.CHECK_IN) {
+                    // Check if already checked in
+                    if (!existingAttendance.isEmpty) {
+                        val existing = existingAttendance.documents[0]
+                        if (existing.getTimestamp("checkIn") != null) {
+                            showError("Anda sudah absen datang hari ini")
+                            return@launch
+                        }
+                    }
+
+                    // Check if too late (more than 30 min after on-time)
+                    if (currentTime > lateLimit) {
+                        showError("Sudah melewati batas waktu absen ($lateLimit)")
+                        return@launch
+                    }
+
+                    // Determine status based on time
+                    val status = if (currentTime <= checkInOnTime) "hadir" else "terlambat"
+
+                    // Create attendance record with accuracy
+                    val timestamp = Timestamp.now()
+                    val attendanceData = hashMapOf(
+                        "studentId" to studentId,
+                        "dudiId" to dudiId,
+                        "company" to company,
+                        "date" to today,
+                        "checkIn" to timestamp,
+                        "checkOut" to null,
+                        "status" to status,
+                        "type" to "face_recognition",
+                        "checkInAccuracy" to accuracyPercent
+                    )
+
+                    withContext(Dispatchers.IO) {
+                        if (existingAttendance.isEmpty) {
+                            db.collection("attendance").add(attendanceData).await()
+                        } else {
+                            db.collection("attendance")
+                                .document(existingAttendance.documents[0].id)
+                                .update("checkIn", timestamp, "status", status)
+                                .await()
+                        }
+                    }
+
+                    val statusText = if (status == "hadir") "Hadir" else "Terlambat"
+                    runOnUiThread {
+                        livenessOverlay.setSuccess(true)
+                        progressBar.visibility = View.GONE
+                        tvInstruction.text = "Absen Datang Berhasil!"
+                        tvLivenessStatus.text = "✓ Status: $statusText\nJam: $currentTime"
+                        tvLivenessStatus.setTextColor(getColor(R.color.attendance_present))
+                    }
+
+                    Toast.makeText(this@FaceRecognitionActivity, "Absensi berhasil!", Toast.LENGTH_SHORT).show()
+                    delay(1500)
+                    setResult(RESULT_OK)
+                    finish()
+
+                } else {
+                    // CHECK_OUT
+                    if (existingAttendance.isEmpty) {
+                        showError("Anda belum absen datang hari ini")
+                        return@launch
+                    }
+
+                    val existing = existingAttendance.documents[0]
+                    if (existing.getTimestamp("checkIn") == null) {
+                        showError("Anda belum absen datang hari ini")
+                        return@launch
+                    }
+
+                    if (existing.getTimestamp("checkOut") != null) {
+                        showError("Anda sudah absen pulang hari ini")
+                        return@launch
+                    }
+
+                    // Check minimum checkout time
+                    if (currentTime < checkOutMinTime) {
+                        showError("Belum waktunya pulang (minimal jam $checkOutMinTime)")
+                        return@launch
+                    }
+
+                    val timestamp = Timestamp.now()
+                    withContext(Dispatchers.IO) {
+                        db.collection("attendance")
+                            .document(existing.id)
+                            .update(
+                                "checkOut", timestamp,
+                                "checkOutAccuracy", accuracyPercent
+                            )
+                            .await()
+                    }
+
+                    runOnUiThread {
+                        livenessOverlay.setSuccess(true)
+                        progressBar.visibility = View.GONE
+                        tvInstruction.text = "Absen Pulang Berhasil!"
+                        tvLivenessStatus.text = "✓ Jam Pulang: $currentTime"
+                        tvLivenessStatus.setTextColor(getColor(R.color.attendance_present))
+                    }
+
+                    Toast.makeText(this@FaceRecognitionActivity, "Absensi berhasil!", Toast.LENGTH_SHORT).show()
+                    delay(1500)
+                    setResult(RESULT_OK)
+                    finish()
+                }
 
             } catch (e: Exception) {
                 Log.e(TAG, "Error recording attendance", e)
@@ -377,60 +559,46 @@ class FaceRecognitionActivity : AppCompatActivity() {
         }
     }
 
-    private fun showLoading(show: Boolean) {
-        progressBar.visibility = if (show) View.VISIBLE else View.GONE
-        btnCapture.isEnabled = !show
-    }
-
     private fun showError(message: String) {
-        isProcessing = false
-        showLoading(false)
-        tvLivenessStatus.text = message
-        tvLivenessStatus.setTextColor(getColor(android.R.color.holo_red_light))
-        btnRetry.visibility = View.VISIBLE
-        btnCapture.visibility = View.GONE
+        runOnUiThread {
+            progressBar.visibility = View.GONE
+            tvLivenessStatus.text = message
+            tvLivenessStatus.setTextColor(getColor(android.R.color.holo_red_light))
+            btnRetry.visibility = View.VISIBLE
+            livenessOverlay.reset()
+        }
+        isProcessing.set(false)
+        isVerified.set(false)
     }
 
     private fun resetUI() {
-        isProcessing = false
-        showLoading(false)
-        tvLivenessStatus.visibility = View.GONE
+        progressBar.visibility = View.GONE
+        tvLivenessStatus.visibility = View.VISIBLE
+        tvLivenessStatus.text = "Verifikasi otomatis aktif..."
+        tvLivenessStatus.setTextColor(getColor(R.color.text_secondary))
+        val typeText = if (attendanceType == AttendanceType.CHECK_IN) "Absen Datang" else "Absen Pulang"
+        tvInstruction.text = "$typeText - Arahkan wajah ke kamera"
         btnRetry.visibility = View.GONE
-        btnCapture.visibility = View.VISIBLE
-        btnCapture.isEnabled = true
+        livenessOverlay.reset()
     }
 
     private fun allPermissionsGranted() = REQUIRED_PERMISSIONS.all {
         ContextCompat.checkSelfPermission(baseContext, it) == PackageManager.PERMISSION_GRANTED
     }
 
-    override fun onRequestPermissionsResult(
-        requestCode: Int, permissions: Array<String>, grantResults: IntArray
-    ) {
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQUEST_CODE_PERMISSIONS) {
-            if (allPermissionsGranted()) {
-                checkFaceRegistration()
-            } else {
-                Toast.makeText(this, "Izin kamera diperlukan", Toast.LENGTH_SHORT).show()
-                finish()
-            }
+            if (allPermissionsGranted()) checkFaceRegistration()
+            else { Toast.makeText(this, "Izin kamera diperlukan", Toast.LENGTH_SHORT).show(); finish() }
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        BrightnessHelper.restoreBrightness(this)
         cameraExecutor.shutdown()
-        faceRecognitionManager.release() // Release TFLite interpreter
+        faceRecognitionManager.release()
         scope.cancel()
     }
-}
-
-
-// Extension function untuk convert ImageProxy ke Bitmap
-fun ImageProxy.toBitmap(): Bitmap {
-    val buffer: ByteBuffer = planes[0].buffer
-    val bytes = ByteArray(buffer.remaining())
-    buffer.get(bytes)
-    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
 }

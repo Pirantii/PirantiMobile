@@ -38,11 +38,6 @@ class SplashScreenActivity : AppCompatActivity() {
             alpha = 0f
             translationY = 50f
         }
-
-        binding.appSubtitle.apply {
-            alpha = 0f
-            translationY = 50f
-        }
     }
 
     private fun startSplashAnimation() {
@@ -102,27 +97,7 @@ class SplashScreenActivity : AppCompatActivity() {
             interpolator = DecelerateInterpolator(1.2f)
         }
 
-        // Animator untuk subjudul
-        val subtitleFadeAnimator = ObjectAnimator.ofFloat(
-            binding.appSubtitle,
-            View.ALPHA,
-            0f, 1f
-        ).apply {
-            duration = 500
-            startDelay = 600
-        }
-
-        val subtitleTranslationAnimator = ObjectAnimator.ofFloat(
-            binding.appSubtitle,
-            View.TRANSLATION_Y,
-            50f, 0f
-        ).apply {
-            duration = 600
-            startDelay = 600
-            interpolator = DecelerateInterpolator(1.2f)
-        }
-
-        // Gabungkan semua animator
+        // Gabungkan semua animator (tanpa subtitle)
         val animatorSet = AnimatorSet().apply {
             playTogether(
                 logoScaleXAnimator,
@@ -130,9 +105,7 @@ class SplashScreenActivity : AppCompatActivity() {
                 logoFadeAnimator,
                 logoTranslationAnimator,
                 titleFadeAnimator,
-                titleTranslationAnimator,
-                subtitleFadeAnimator,
-                subtitleTranslationAnimator
+                titleTranslationAnimator
             )
         }
 

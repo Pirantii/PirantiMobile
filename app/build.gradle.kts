@@ -41,7 +41,7 @@ android {
         jvmTarget = "1.8"
     }
 
-    // PENTING: Untuk PyTorch model
+    // PENTING: Untuk PyTorch Lite model
     aaptOptions {
         noCompress("ptl")
         noCompress("pt")
@@ -62,7 +62,7 @@ android {
                 "META-INF/*.kotlin_module"
             )
         }
-        // Tambahan untuk PyTorch
+        // Tambahan untuk PyTorch Lite
         jniLibs {
             pickFirsts += setOf(
                 "lib/x86/libc++_shared.so",
@@ -107,9 +107,9 @@ dependencies {
     // ML Kit
     implementation(libs.mlkit.face.detection)
 
-    // PyTorch Mobile - GANTI TENSORFLOW LITE
-    implementation("org.pytorch:pytorch_android:1.13.1")
-    implementation("org.pytorch:pytorch_android_torchvision:1.13.1")
+    // PyTorch Lite - VERSI LITE UNTUK MOBILE
+    implementation("org.pytorch:pytorch_android_lite:1.12.2")
+    implementation("org.pytorch:pytorch_android_torchvision_lite:1.12.2")
 
     // Guava - Fix ListenableFuture
     implementation(libs.guava)

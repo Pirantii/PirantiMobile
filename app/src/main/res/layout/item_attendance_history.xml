@@ -8,7 +8,7 @@
     android:layout_marginHorizontal="16dp"
     android:layout_marginVertical="4dp"
     app:cardCornerRadius="12dp"
-    app:cardElevation="2dp"
+    app:cardElevation="1dp"
     app:cardBackgroundColor="@color/white">
 
     <LinearLayout
@@ -56,19 +56,30 @@
                 android:id="@+id/tv_attendance_location"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:textColor="@color/primary"
-                android:textSize="16sp"
+                android:textColor="@color/text_primary"
+                android:textSize="14sp"
                 android:textStyle="bold"
+                android:maxLines="1"
+                android:ellipsize="end"
                 tools:text="PT. Example Indonesia" />
 
             <TextView
                 android:id="@+id/tv_attendance_time"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:textColor="@color/text_primary"
-                android:textSize="14sp"
-                android:layout_marginTop="2dp"
-                tools:text="08:30" />
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp"
+                tools:text="Datang: 08:30 | Pulang: 17:00" />
+
+            <TextView
+                android:id="@+id/tv_attendance_accuracy"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textColor="@color/primary"
+                android:textSize="11sp"
+                android:visibility="gone"
+                tools:text="Akurasi: 97%" />
+
         </LinearLayout>
 
         <!-- Status Badge -->
@@ -77,11 +88,11 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="Hadir"
-            android:textColor="#10B981"
+            android:textColor="@color/white"
             android:background="@drawable/status_badge_background"
             android:paddingVertical="4dp"
-            android:paddingHorizontal="12dp"
-            android:textSize="12sp"
+            android:paddingHorizontal="10dp"
+            android:textSize="11sp"
             android:textStyle="bold" />
 
     </LinearLayout>

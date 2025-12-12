@@ -36,6 +36,8 @@
     <color name="accent_20">#33FF4081</color>
 
     <color name="attendance_present">#4CAF50</color>  <!-- Green -->
+    <color name="attendance_late">#FF9800</color>     <!-- Orange -->
+    <color name="attendance_absent">#F44336</color>   <!-- Red -->
     <color name="attendance_excused">#FFC107</color>  <!-- Amber/Yellow -->
     <color name="attendance_sick">#F44336</color>     <!-- Red -->
     <!-- Approved -->

@@ -2,23 +2,24 @@ package com.nouzen.siaprak.siswa.fragment
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.LinearLayout
+import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.cardview.widget.CardView
+import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.Query
 import com.google.zxing.integration.android.IntentIntegrator
 import com.nouzen.siaprak.R
 import com.nouzen.siaprak.siswa.absensi.FaceRecognitionActivity
+import com.nouzen.siaprak.siswa.absensi.FaceRegistrationActivity
 import com.nouzen.siaprak.siswa.absensi.PortraitCaptureActivity
 import java.text.SimpleDateFormat
 import java.util.*
@@ -29,22 +30,27 @@ class AbsensiFragment : Fragment() {
 
     private lateinit var userId: String
     private lateinit var userName: String
-    private lateinit var userEmail: String
 
-    private lateinit var btnFaceRecognition: MaterialButton
+    // Views
+    private lateinit var tvTodayDate: TextView
+    private lateinit var tvStatusBadge: TextView
+    private lateinit var tvCheckInTime: TextView
+    private lateinit var tvCheckOutTime: TextView
+    private lateinit var tvFaceStatus: TextView
+    private lateinit var ivFaceStatus: ImageView
+    private lateinit var btnRegisterFace: MaterialButton
+    private lateinit var btnUpdateFace: MaterialButton
+    private lateinit var btnCheckIn: MaterialButton
+    private lateinit var btnCheckOut: MaterialButton
     private lateinit var btnScanQr: MaterialButton
-    private lateinit var tvLastAttendanceTime: TextView
-    private lateinit var tvLastAttendanceLocation: TextView
-    private lateinit var statsContainer: LinearLayout
+    private lateinit var tvStatHadir: TextView
+    private lateinit var tvStatTerlambat: TextView
+    private lateinit var tvStatAlpha: TextView
 
-    private var isLoadingStats = false
-    private var isProcessingAttendance = false
-    private var hasProcessedYesterday = false
-
-    // Variable untuk mencegah spam checking
-    private var isCheckingAttendance = false
-    private var lastAttendanceCheckTime = 0L
-    private val ATTENDANCE_CHECK_COOLDOWN = 2000L // 2 detik cooldown
+    private var isFaceRegistered = false
+    private var todayCheckIn: Timestamp? = null
+    private var todayCheckOut: Timestamp? = null
+    private var todayStatus: String? = null
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View? {
         return inflater.inflate(R.layout.fragment_absensi, container, false)
@@ -56,464 +62,361 @@ class AbsensiFragment : Fragment() {
         val sharedPref = requireActivity().getSharedPreferences("UserPrefs", Context.MODE_PRIVATE)
         userId = sharedPref.getString("userId", "") ?: ""
         userName = sharedPref.getString("userName", "") ?: ""
-        userEmail = sharedPref.getString("userEmail", "") ?: ""
 
         if (userId.isEmpty()) {
-            Toast.makeText(context, "Sesi login tidak valid. Silakan login kembali.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Sesi login tidak valid", Toast.LENGTH_SHORT).show()
             return
         }
 
-        btnFaceRecognition = view.findViewById(R.id.btn_face_recognition)
-        btnScanQr = view.findViewById(R.id.btn_scan_qr)
-        tvLastAttendanceTime = view.findViewById(R.id.tv_last_attendance_time)
-        tvLastAttendanceLocation = view.findViewById(R.id.tv_last_attendance_location)
-        statsContainer = view.findViewById(R.id.stats_container)
+        initializeViews(view)
+        setupClickListeners()
+        loadData()
+    }
 
-        btnFaceRecognition.setOnClickListener {
-            checkTodayAttendanceBeforeAction(true)
+    override fun onResume() {
+        super.onResume()
+        loadTodayAttendance()
+    }
+
+    private fun initializeViews(view: View) {
+        tvTodayDate = view.findViewById(R.id.tv_today_date)
+        tvStatusBadge = view.findViewById(R.id.tv_status_badge)
+        tvCheckInTime = view.findViewById(R.id.tv_check_in_time)
+        tvCheckOutTime = view.findViewById(R.id.tv_check_out_time)
+        tvFaceStatus = view.findViewById(R.id.tv_face_status)
+        ivFaceStatus = view.findViewById(R.id.iv_face_status)
+        btnRegisterFace = view.findViewById(R.id.btn_register_face)
+        btnUpdateFace = view.findViewById(R.id.btn_update_face)
+        btnCheckIn = view.findViewById(R.id.btn_check_in)
+        btnCheckOut = view.findViewById(R.id.btn_check_out)
+        btnScanQr = view.findViewById(R.id.btn_scan_qr)
+        tvStatHadir = view.findViewById(R.id.tv_stat_hadir)
+        tvStatTerlambat = view.findViewById(R.id.tv_stat_terlambat)
+        tvStatAlpha = view.findViewById(R.id.tv_stat_alpha)
+
+        // Set today's date
+        val dateFormat = SimpleDateFormat("EEEE, dd MMMM yyyy", Locale("id", "ID"))
+        tvTodayDate.text = dateFormat.format(Date())
+    }
+
+    private fun setupClickListeners() {
+        btnCheckIn.setOnClickListener {
+            if (!isFaceRegistered) {
+                Toast.makeText(context, "Daftar wajah terlebih dahulu", Toast.LENGTH_SHORT).show()
+                startFaceRegistration()
+            } else if (todayCheckIn != null) {
+                Toast.makeText(context, "Anda sudah absen datang hari ini", Toast.LENGTH_SHORT).show()
+            } else {
+                startFaceRecognition(FaceRecognitionActivity.TYPE_CHECK_IN)
+            }
+        }
+
+        btnCheckOut.setOnClickListener {
+            if (!isFaceRegistered) {
+                Toast.makeText(context, "Daftar wajah terlebih dahulu", Toast.LENGTH_SHORT).show()
+                startFaceRegistration()
+            } else if (todayCheckIn == null) {
+                Toast.makeText(context, "Anda belum absen datang hari ini", Toast.LENGTH_SHORT).show()
+            } else if (todayCheckOut != null) {
+                Toast.makeText(context, "Anda sudah absen pulang hari ini", Toast.LENGTH_SHORT).show()
+            } else {
+                startFaceRecognition(FaceRecognitionActivity.TYPE_CHECK_OUT)
+            }
         }
 
         btnScanQr.setOnClickListener {
-            checkTodayAttendanceBeforeAction(false)
+            startQrScanner()
         }
 
-        loadInitialData()
+        btnRegisterFace.setOnClickListener {
+            startFaceRegistration()
+        }
+
+        btnUpdateFace.setOnClickListener {
+            MaterialAlertDialogBuilder(requireContext())
+                .setTitle("Perbarui Data Wajah")
+                .setMessage("Data wajah lama akan diganti. Lanjutkan?")
+                .setPositiveButton("Ya") { _, _ -> startFaceRegistration() }
+                .setNegativeButton("Batal", null)
+                .show()
+        }
     }
 
-    private fun loadInitialData() {
-        loadLastAttendance()
-        loadAttendanceStats()
-        // Hanya process yesterday attendance setelah ada minimal 1 hari absensi
-        checkIfShouldProcessYesterday()
+    private fun loadData() {
+        checkFaceRegistrationStatus()
+        loadTodayAttendance()
+        loadMonthlyStats()
     }
 
-    private fun checkIfShouldProcessYesterday() {
-        if (!isAdded || hasProcessedYesterday) return
+    private fun checkFaceRegistrationStatus() {
+        if (!isAdded) return
 
-        // Cek apakah user sudah pernah absen sebelumnya
-        db.collection("attendance")
-            .whereEqualTo("studentId", userId)
-            .whereEqualTo("status", "hadir")
-            .limit(1)
+        tvFaceStatus.text = "Memeriksa..."
+        btnRegisterFace.visibility = View.GONE
+        btnUpdateFace.visibility = View.GONE
+
+        db.collection("faceData")
+            .document(userId)
             .get()
-            .addOnSuccessListener { documents ->
+            .addOnSuccessListener { document ->
                 if (!isAdded) return@addOnSuccessListener
 
-                // Hanya process yesterday jika sudah pernah ada absensi sebelumnya
-                if (!documents.isEmpty) {
-                    processYesterdayAttendance()
+                isFaceRegistered = document.exists() && document.getBoolean("isRegistered") == true
+
+                if (isFaceRegistered) {
+                    tvFaceStatus.text = "✓ Wajah sudah terdaftar"
+                    tvFaceStatus.setTextColor(ContextCompat.getColor(requireContext(), R.color.attendance_present))
+                    ivFaceStatus.setColorFilter(ContextCompat.getColor(requireContext(), R.color.attendance_present))
+                    btnUpdateFace.visibility = View.VISIBLE
+                    btnRegisterFace.visibility = View.GONE
+                } else {
+                    tvFaceStatus.text = "⚠ Wajah belum terdaftar"
+                    tvFaceStatus.setTextColor(ContextCompat.getColor(requireContext(), R.color.attendance_late))
+                    ivFaceStatus.setColorFilter(ContextCompat.getColor(requireContext(), R.color.attendance_late))
+                    btnRegisterFace.visibility = View.VISIBLE
+                    btnUpdateFace.visibility = View.GONE
                 }
-                hasProcessedYesterday = true
+                
+                updateButtonStates()
+            }
+            .addOnFailureListener {
+                if (!isAdded) return@addOnFailureListener
+                tvFaceStatus.text = "Gagal memeriksa status"
             }
     }
 
-    private fun checkTodayAttendanceBeforeAction(useFaceRecognition: Boolean) {
+    private fun loadTodayAttendance() {
         if (!isAdded) return
 
-        // Cek apakah sedang dalam proses checking
-        if (isCheckingAttendance) {
-            return
-        }
-
-        // Cek cooldown untuk mencegah spam
-        val currentTime = System.currentTimeMillis()
-        if (currentTime - lastAttendanceCheckTime < ATTENDANCE_CHECK_COOLDOWN) {
-            return
-        }
-
-        // Set flag dan waktu terakhir check
-        isCheckingAttendance = true
-        lastAttendanceCheckTime = currentTime
-
-        val calendar = Calendar.getInstance()
-        calendar.set(Calendar.HOUR_OF_DAY, 0)
-        calendar.set(Calendar.MINUTE, 0)
-        calendar.set(Calendar.SECOND, 0)
-        calendar.set(Calendar.MILLISECOND, 0)
-        val startOfDay = Timestamp(calendar.time)
-
-        calendar.set(Calendar.HOUR_OF_DAY, 23)
-        calendar.set(Calendar.MINUTE, 59)
-        calendar.set(Calendar.SECOND, 59)
-        val endOfDay = Timestamp(calendar.time)
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
 
         db.collection("attendance")
             .whereEqualTo("studentId", userId)
-            .whereEqualTo("status", "hadir")
-            .whereGreaterThanOrEqualTo("timestamp", startOfDay)
-            .whereLessThanOrEqualTo("timestamp", endOfDay)
-            .get()
-            .addOnSuccessListener { documents ->
-                if (!isAdded) {
-                    isCheckingAttendance = false
-                    return@addOnSuccessListener
-                }
-
-                if (!documents.isEmpty) {
-                    Toast.makeText(context, "Anda sudah melakukan absensi hari ini!", Toast.LENGTH_LONG).show()
-                } else {
-                    if (useFaceRecognition) {
-                        startFaceRecognition()
-                    } else {
-                        showAttendanceMethodDialog()
-                    }
-                }
-            }
-            .addOnFailureListener { e ->
-                if (!isAdded) {
-                    isCheckingAttendance = false
-                    return@addOnFailureListener
-                }
-                Toast.makeText(context, "Gagal memeriksa status absensi: ${e.message}", Toast.LENGTH_SHORT).show()
-            }
-            .addOnCompleteListener {
-                // Reset flag setelah selesai
-                isCheckingAttendance = false
-            }
-    }
-
-    private fun showAttendanceMethodDialog() {
-        if (!isAdded) return
-
-        MaterialAlertDialogBuilder(requireContext())
-            .setTitle("Pilih Metode Absensi")
-            .setMessage("Silakan pilih cara untuk melakukan absensi:")
-            .setPositiveButton("Face Recognition") { dialog, _ ->
-                dialog.dismiss()
-                startFaceRecognition()
-            }
-            .setNegativeButton("Scan QR") { dialog, _ ->
-                dialog.dismiss()
-                startQRScanner()
-            }
-            .setNeutralButton("Batal", null)
-            .show()
-    }
-
-    private fun startFaceRecognition() {
-        if (!isAdded) return
-
-        val intent = Intent(requireContext(), FaceRecognitionActivity::class.java)
-        startActivity(intent)
-    }
-
-    private fun startQRScanner() {
-        if (!isAdded) return
-
-        val integrator = IntentIntegrator.forSupportFragment(this)
-        integrator.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
-        integrator.setPrompt(getString(R.string.scan_qr_prompt))
-        integrator.setCameraId(0)
-        integrator.setBeepEnabled(true)
-        integrator.setBarcodeImageEnabled(false)
-        integrator.setOrientationLocked(true)
-        integrator.setCaptureActivity(PortraitCaptureActivity::class.java)
-        integrator.initiateScan()
-    }
-
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        val result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
-        if (result != null) {
-            if (result.contents == null) {
-                if (isAdded) {
-                    Toast.makeText(context, "Pemindaian dibatalkan", Toast.LENGTH_SHORT).show()
-                }
-            } else {
-                processQRContent(result.contents)
-            }
-        } else {
-            super.onActivityResult(requestCode, resultCode, data)
-        }
-    }
-
-    private fun processQRContent(qrContent: String) {
-        if (!isAdded) return
-
-        val qrParts = qrContent.split("|")
-        if (qrParts.size < 3) {
-            Toast.makeText(context, "Format QR tidak valid", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val dudiId = qrParts[0]
-        val company = qrParts[1]
-        val location = qrParts[2]
-
-        db.collection("studentAssignments")
-            .whereEqualTo("studentId", userId)
-            .whereEqualTo("dudiId", dudiId)
+            .whereEqualTo("date", today)
             .get()
             .addOnSuccessListener { documents ->
                 if (!isAdded) return@addOnSuccessListener
 
                 if (documents.isEmpty) {
-                    Toast.makeText(context, "Anda tidak terdaftar di tempat magang ini", Toast.LENGTH_LONG).show()
+                    // No attendance today
+                    todayCheckIn = null
+                    todayCheckOut = null
+                    todayStatus = null
+                    updateTodayUI()
                 } else {
-                    recordAttendance(userId, dudiId, company, location)
+                    val doc = documents.documents[0]
+                    todayCheckIn = doc.getTimestamp("checkIn")
+                    todayCheckOut = doc.getTimestamp("checkOut")
+                    todayStatus = doc.getString("status")
+                    updateTodayUI()
                 }
             }
-            .addOnFailureListener { e ->
+            .addOnFailureListener {
                 if (!isAdded) return@addOnFailureListener
-                Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Gagal memuat data absensi", Toast.LENGTH_SHORT).show()
             }
     }
 
-    private fun recordAttendance(studentId: String, dudiId: String, company: String, location: String) {
-        if (isProcessingAttendance || !isAdded) return
-        isProcessingAttendance = true
+    private fun updateTodayUI() {
+        val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
+        
+        // Update check-in time
+        if (todayCheckIn != null) {
+            tvCheckInTime.text = timeFormat.format(todayCheckIn!!.toDate())
+            tvCheckInTime.setTextColor(ContextCompat.getColor(requireContext(), R.color.attendance_present))
+        } else {
+            tvCheckInTime.text = "--:--"
+            tvCheckInTime.setTextColor(ContextCompat.getColor(requireContext(), R.color.text_secondary))
+        }
 
-        val timestamp = Timestamp.now()
-        val attendanceData = hashMapOf(
-            "studentId" to studentId,
-            "dudiId" to dudiId,
-            "dudiName" to company,
-            "company" to company,
-            "location" to location,
-            "timestamp" to timestamp,
-            "type" to "qr_scan",
-            "status" to "hadir"
-        )
+        // Update check-out time
+        if (todayCheckOut != null) {
+            tvCheckOutTime.text = timeFormat.format(todayCheckOut!!.toDate())
+            tvCheckOutTime.setTextColor(ContextCompat.getColor(requireContext(), R.color.attendance_present))
+        } else {
+            tvCheckOutTime.text = "--:--"
+            tvCheckOutTime.setTextColor(ContextCompat.getColor(requireContext(), R.color.text_secondary))
+        }
 
-        db.collection("attendance")
-            .add(attendanceData)
-            .addOnSuccessListener {
-                if (!isAdded) return@addOnSuccessListener
-                Toast.makeText(context, "Absensi berhasil dicatat!", Toast.LENGTH_SHORT).show()
-                refreshAttendanceData()
-            }
-            .addOnFailureListener { e ->
-                if (!isAdded) return@addOnFailureListener
-                Toast.makeText(context, "Gagal mencatat absensi: ${e.message}", Toast.LENGTH_SHORT).show()
-            }
-            .addOnCompleteListener {
-                isProcessingAttendance = false
+        // Update status badge
+        updateStatusBadge()
+        updateButtonStates()
+    }
+
+    private fun updateStatusBadge() {
+        val (text, color) = when {
+            todayCheckIn == null -> Pair("Belum Absen", R.color.text_secondary)
+            todayCheckOut != null -> Pair(if (todayStatus == "terlambat") "Terlambat" else "Lengkap", 
+                if (todayStatus == "terlambat") R.color.attendance_late else R.color.attendance_present)
+            todayStatus == "terlambat" -> Pair("Terlambat", R.color.attendance_late)
+            else -> Pair("Hadir", R.color.attendance_present)
+        }
+
+        tvStatusBadge.text = text
+        val bgColor = ContextCompat.getColor(requireContext(), color)
+        (tvStatusBadge.background as? GradientDrawable)?.setColor(bgColor)
+            ?: run {
+                val drawable = GradientDrawable().apply {
+                    setColor(bgColor)
+                    cornerRadius = 16f
+                }
+                tvStatusBadge.background = drawable
             }
     }
 
-    private fun loadLastAttendance() {
+    private fun updateButtonStates() {
+        // Check-in button
+        btnCheckIn.isEnabled = isFaceRegistered && todayCheckIn == null
+        btnCheckIn.alpha = if (btnCheckIn.isEnabled) 1f else 0.5f
+
+        // Check-out button
+        btnCheckOut.isEnabled = isFaceRegistered && todayCheckIn != null && todayCheckOut == null
+        btnCheckOut.alpha = if (btnCheckOut.isEnabled) 1f else 0.5f
+    }
+
+    private fun loadMonthlyStats() {
         if (!isAdded) return
-
-        db.collection("attendance")
-            .whereEqualTo("studentId", userId)
-            .whereEqualTo("status", "hadir")
-            .orderBy("timestamp", Query.Direction.DESCENDING)
-            .limit(1)
-            .get()
-            .addOnSuccessListener { documents ->
-                if (!isAdded) return@addOnSuccessListener
-
-                if (!documents.isEmpty) {
-                    val document = documents.documents[0]
-                    val timestamp = document.getTimestamp("timestamp")
-                    val company = document.getString("company") ?:
-                    document.getString("dudiName") ?: "Tidak diketahui"
-
-                    val dateFormat = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale("id", "ID"))
-                    val dateString = if (timestamp != null) dateFormat.format(timestamp.toDate()) else "-- --- ----, --:--"
-
-                    tvLastAttendanceTime.text = dateString
-                    tvLastAttendanceLocation.text = company
-                } else {
-                    tvLastAttendanceTime.text = "Belum ada absensi"
-                    tvLastAttendanceLocation.text = "-"
-                }
-            }
-    }
-
-    private fun processYesterdayAttendance() {
-        if (!isAdded) return
-
-        val todayCalendar = Calendar.getInstance()
-        todayCalendar.set(Calendar.HOUR_OF_DAY, 0)
-        todayCalendar.set(Calendar.MINUTE, 0)
-        todayCalendar.set(Calendar.SECOND, 0)
-        todayCalendar.set(Calendar.MILLISECOND, 0)
-        val todayStart = Timestamp(todayCalendar.time)
-
-        val yesterdayCalendar = Calendar.getInstance()
-        yesterdayCalendar.add(Calendar.DAY_OF_MONTH, -1)
-        yesterdayCalendar.set(Calendar.HOUR_OF_DAY, 0)
-        yesterdayCalendar.set(Calendar.MINUTE, 0)
-        yesterdayCalendar.set(Calendar.SECOND, 0)
-        yesterdayCalendar.set(Calendar.MILLISECOND, 0)
-        val yesterdayStart = Timestamp(yesterdayCalendar.time)
-
-        db.collection("attendance")
-            .whereEqualTo("studentId", userId)
-            .whereGreaterThanOrEqualTo("timestamp", yesterdayStart)
-            .whereLessThan("timestamp", todayStart)
-            .get()
-            .addOnSuccessListener { documents ->
-                if (!isAdded) return@addOnSuccessListener
-
-                var hasValidAttendance = false
-                var hasAbsentRecord = false
-
-                for (doc in documents) {
-                    val status = doc.getString("status") ?: ""
-                    when (status) {
-                        "hadir", "izin" -> hasValidAttendance = true
-                        "tidak hadir" -> hasAbsentRecord = true
-                    }
-                }
-
-                if (documents.isEmpty || (!hasValidAttendance && !hasAbsentRecord)) {
-                    markAsAbsent(yesterdayStart)
-                }
-            }
-    }
-
-    private fun markAsAbsent(timestamp: Timestamp) {
-        if (isProcessingAttendance || !isAdded) return
-
-        db.collection("studentAssignments")
-            .whereEqualTo("studentId", userId)
-            .limit(1)
-            .get()
-            .addOnSuccessListener { assignments ->
-                if (!isAdded) return@addOnSuccessListener
-
-                if (!assignments.isEmpty) {
-                    val assignment = assignments.documents[0]
-                    val dudiId = assignment.getString("dudiId") ?: return@addOnSuccessListener
-
-                    db.collection("dudi").document(dudiId).get()
-                        .addOnSuccessListener { dudiDoc ->
-                            if (!isAdded) return@addOnSuccessListener
-
-                            if (dudiDoc.exists()) {
-                                val company = dudiDoc.getString("company") ?: "Tidak diketahui"
-                                val location = dudiDoc.getString("location") ?: ""
-
-                                val attendanceData = hashMapOf(
-                                    "studentId" to userId,
-                                    "dudiId" to dudiId,
-                                    "dudiName" to company,
-                                    "company" to company,
-                                    "location" to location,
-                                    "timestamp" to timestamp,
-                                    "type" to "auto_record",
-                                    "status" to "tidak hadir"
-                                )
-
-                                db.collection("attendance").add(attendanceData)
-                                    .addOnSuccessListener {
-                                        if (!isAdded) return@addOnSuccessListener
-                                        loadAttendanceStats()
-                                    }
-                            }
-                        }
-                }
-            }
-    }
-
-    private fun loadAttendanceStats() {
-        if (isLoadingStats || !isAdded) return
-        isLoadingStats = true
-
-        statsContainer.removeAllViews()
 
         val calendar = Calendar.getInstance()
-        val currentMonth = calendar.get(Calendar.MONTH)
-        val currentYear = calendar.get(Calendar.YEAR)
-
-        calendar.set(currentYear, currentMonth, 1, 0, 0, 0)
-        calendar.set(Calendar.MILLISECOND, 0)
-        val startDate = Timestamp(calendar.time)
-
-        calendar.set(Calendar.DAY_OF_MONTH, calendar.getActualMaximum(Calendar.DAY_OF_MONTH))
-        calendar.set(Calendar.HOUR_OF_DAY, 23)
-        calendar.set(Calendar.MINUTE, 59)
-        calendar.set(Calendar.SECOND, 59)
-        calendar.set(Calendar.MILLISECOND, 999)
-        val endDate = Timestamp(calendar.time)
+        val year = calendar.get(Calendar.YEAR)
+        val month = calendar.get(Calendar.MONTH) + 1
+        val monthPrefix = String.format("%04d-%02d", year, month)
 
         db.collection("attendance")
             .whereEqualTo("studentId", userId)
-            .whereGreaterThanOrEqualTo("timestamp", startDate)
-            .whereLessThanOrEqualTo("timestamp", endDate)
             .get()
             .addOnSuccessListener { documents ->
                 if (!isAdded) return@addOnSuccessListener
 
-                val processedDates = mutableSetOf<String>()
-                var hadirCount = 0
-                var tidakHadirCount = 0
+                var hadir = 0
+                var terlambat = 0
+                var alpha = 0
 
-                val sortedDocs = documents.sortedByDescending {
-                    it.getTimestamp("timestamp")?.toDate()?.time ?: 0L
-                }
+                for (doc in documents) {
+                    val date = doc.getString("date") ?: continue
+                    if (!date.startsWith(monthPrefix)) continue
 
-                for (doc in sortedDocs) {
-                    val timestamp = doc.getTimestamp("timestamp")
-                    if (timestamp != null) {
-                        val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-                        val dateKey = dateFormat.format(timestamp.toDate())
-
-                        if (!processedDates.contains(dateKey)) {
-                            processedDates.add(dateKey)
-
-                            val status = doc.getString("status") ?: ""
-                            when (status) {
-                                "hadir" -> hadirCount++
-                                "tidak hadir" -> tidakHadirCount++
-                                "izin" -> hadirCount++
-                            }
-                        }
+                    when (doc.getString("status")) {
+                        "hadir" -> hadir++
+                        "terlambat" -> terlambat++
+                        "alpha" -> alpha++
                     }
                 }
 
-                createStatCard("Hadir", hadirCount, R.color.accent)
-                createStatCard("Tidak Hadir", tidakHadirCount, android.R.color.holo_red_light)
-            }
-            .addOnFailureListener { e ->
-                if (!isAdded) return@addOnFailureListener
-                Toast.makeText(context, "Gagal memuat statistik: ${e.message}", Toast.LENGTH_SHORT).show()
-            }
-            .addOnCompleteListener {
-                isLoadingStats = false
+                tvStatHadir.text = hadir.toString()
+                tvStatTerlambat.text = terlambat.toString()
+                tvStatAlpha.text = alpha.toString()
             }
     }
 
-    private fun createStatCard(label: String, count: Int, colorResId: Int) {
-        if (!isAdded || !isVisible) return
+    private fun startFaceRegistration() {
+        val intent = Intent(requireContext(), FaceRegistrationActivity::class.java)
+        startActivity(intent)
+    }
 
-        try {
-            val inflater = LayoutInflater.from(requireContext())
-            val cardView = inflater.inflate(R.layout.item_attendance_stat, statsContainer, false) as CardView
+    private fun startFaceRecognition(type: String) {
+        val intent = Intent(requireContext(), FaceRecognitionActivity::class.java)
+        intent.putExtra(FaceRecognitionActivity.EXTRA_ATTENDANCE_TYPE, type)
+        startActivity(intent)
+    }
 
-            val tvStatLabel = cardView.findViewById<TextView>(R.id.tv_stat_label)
-            val tvStatCount = cardView.findViewById<TextView>(R.id.tv_stat_count)
-            val statIndicator = cardView.findViewById<View>(R.id.stat_indicator)
+    private fun startQrScanner() {
+        val integrator = IntentIntegrator.forSupportFragment(this)
+        integrator.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+        integrator.setPrompt("Arahkan kamera ke QR Code")
+        integrator.setCameraId(0)
+        integrator.setBeepEnabled(true)
+        integrator.setBarcodeImageEnabled(false)
+        integrator.setCaptureActivity(PortraitCaptureActivity::class.java)
+        integrator.initiateScan()
+    }
 
-            tvStatLabel.text = label
-            tvStatCount.text = count.toString()
-            statIndicator.setBackgroundColor(resources.getColor(colorResId, null))
-
-            val params = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f)
-            params.marginEnd = if (statsContainer.childCount == 0) {
-                resources.getDimensionPixelSize(R.dimen.spacing_small)
-            } else {
-                0
-            }
-            cardView.layoutParams = params
-
-            statsContainer.addView(cardView)
-        } catch (e: IllegalStateException) {
-            // Fragment detached
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        val result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
+        if (result != null && result.contents != null) {
+            processQrCode(result.contents)
+        } else {
+            super.onActivityResult(requestCode, resultCode, data)
         }
     }
 
-    private fun refreshAttendanceData() {
-        if (!isAdded) return
-        loadLastAttendance()
-        loadAttendanceStats()
-    }
+    private fun processQrCode(qrContent: String) {
+        // QR format: DUDI_ID|timestamp
+        val parts = qrContent.split("|")
+        if (parts.size < 2) {
+            Toast.makeText(context, "QR Code tidak valid", Toast.LENGTH_SHORT).show()
+            return
+        }
 
-    override fun onResume() {
-        super.onResume()
-        refreshAttendanceData()
-        // Reset flag saat fragment resume
-        isCheckingAttendance = false
+        val dudiId = parts[0]
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
+        val currentTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+
+        // Check if already checked in
+        if (todayCheckIn != null && todayCheckOut != null) {
+            Toast.makeText(context, "Absensi hari ini sudah lengkap", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        // Get DUDI data for time settings
+        db.collection("dudi").document(dudiId).get()
+            .addOnSuccessListener { dudiDoc ->
+                if (!dudiDoc.exists()) {
+                    Toast.makeText(context, "Data DUDI tidak ditemukan", Toast.LENGTH_SHORT).show()
+                    return@addOnSuccessListener
+                }
+
+                val company = dudiDoc.getString("company") ?: "Unknown"
+                val checkInOnTime = dudiDoc.getString("checkInOnTime") ?: "08:00"
+                val checkInLateLimit = dudiDoc.getString("checkInLateLimit") ?: "09:00"
+
+                val timestamp = Timestamp.now()
+
+                if (todayCheckIn == null) {
+                    // Check-in via QR
+                    if (currentTime > checkInLateLimit) {
+                        Toast.makeText(context, "Sudah melewati batas absen datang", Toast.LENGTH_SHORT).show()
+                        return@addOnSuccessListener
+                    }
+
+                    val status = if (currentTime <= checkInOnTime) "hadir" else "terlambat"
+
+                    val attendanceData = hashMapOf(
+                        "studentId" to userId,
+                        "dudiId" to dudiId,
+                        "company" to company,
+                        "date" to today,
+                        "checkIn" to timestamp,
+                        "checkOut" to null,
+                        "status" to status,
+                        "type" to "qr_code"
+                    )
+
+                    db.collection("attendance").add(attendanceData)
+                        .addOnSuccessListener {
+                            Toast.makeText(context, "Absen datang berhasil! Status: $status", Toast.LENGTH_SHORT).show()
+                            loadTodayAttendance()
+                            loadMonthlyStats()
+                        }
+                } else {
+                    // Check-out via QR
+                    db.collection("attendance")
+                        .whereEqualTo("studentId", userId)
+                        .whereEqualTo("date", today)
+                        .get()
+                        .addOnSuccessListener { docs ->
+                            if (docs.isEmpty) return@addOnSuccessListener
+                            
+                            db.collection("attendance")
+                                .document(docs.documents[0].id)
+                                .update("checkOut", timestamp)
+                                .addOnSuccessListener {
+                                    Toast.makeText(context, "Absen pulang berhasil!", Toast.LENGTH_SHORT).show()
+                                    loadTodayAttendance()
+                                }
+                        }
+                }
+            }
     }
 }

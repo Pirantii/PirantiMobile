@@ -8,6 +8,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
+import org.pytorch.LiteModuleLoader
 import org.pytorch.IValue
 import org.pytorch.Module
 import org.pytorch.Tensor
@@ -34,47 +35,50 @@ class FaceRecognitionManager(private val context: Context, private val db: Fireb
 
     private var module: Module? = null
     private val inputSize = 112 // MobileFaceNet input size
-    private val embeddingSize = 512 // MobileFaceNet output embedding size (biasanya 512)
-    private val threshold = 0.4f // Similarity threshold (lower = stricter)
+    private val embeddingSize = 512 // MobileFaceNet output embedding size
+    private val threshold = 0.7f // Similarity threshold
 
     // Normalization values untuk MobileFaceNet (biasanya ImageNet stats)
     private val MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
     private val STD = floatArrayOf(0.229f, 0.224f, 0.225f)
 
+    object FileUtil {
+        fun assetFilePath(context: Context, assetName: String): String {
+            val file = File(context.filesDir, assetName)
+            if (!file.exists()) {
+                context.assets.open(assetName).use { input ->
+                    FileOutputStream(file).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+            }
+            return file.absolutePath
+        }
+    }
+
     init {
         try {
-            // Load PyTorch model
-            module = loadModel("mobilefacenet_mobile.ptl")
+            // Load PyTorch Lite model
+            val modelPath = FileUtil.assetFilePath(context, "mobilefacenet.ptl")
+            android.util.Log.d("FaceRecognition", "Loading model from: $modelPath")
+            module = LiteModuleLoader.load(modelPath)
+            android.util.Log.d("FaceRecognition", "Model loaded successfully: ${module != null}")
         } catch (e: Exception) {
+            android.util.Log.e("FaceRecognition", "Failed to load model", e)
             e.printStackTrace()
         }
     }
 
-    private fun loadModel(modelName: String): Module {
-        // Copy model dari assets ke internal storage (diperlukan oleh PyTorch)
-        val file = File(context.filesDir, modelName)
-        if (!file.exists()) {
-            context.assets.open(modelName).use { inputStream ->
-                FileOutputStream(file).use { outputStream ->
-                    val buffer = ByteArray(4 * 1024)
-                    var read: Int
-                    while (inputStream.read(buffer).also { read = it } != -1) {
-                        outputStream.write(buffer, 0, read)
-                    }
-                    outputStream.flush()
-                }
-            }
-        }
-        return Module.load(file.absolutePath)
-    }
-
     suspend fun detectFace(bitmap: Bitmap): Face? = suspendCoroutine { continuation ->
+        android.util.Log.d("FaceRecognition", "detectFace called - bitmap ${bitmap.width}x${bitmap.height}")
         val image = InputImage.fromBitmap(bitmap, 0)
         detector.process(image)
             .addOnSuccessListener { faces ->
+                android.util.Log.d("FaceRecognition", "Face detection result: ${faces.size} faces found")
                 continuation.resume(faces.firstOrNull())
             }
-            .addOnFailureListener {
+            .addOnFailureListener { e ->
+                android.util.Log.e("FaceRecognition", "Face detection failed", e)
                 continuation.resume(null)
             }
     }
@@ -119,11 +123,11 @@ class FaceRecognitionManager(private val context: Context, private val db: Fireb
     }
 
     /**
-     * Extract face embedding menggunakan PyTorch MobileFaceNet model
+     * Extract face embedding menggunakan PyTorch Lite MobileFaceNet model
      */
     fun extractFaceFeatures(face: Face, bitmap: Bitmap): String {
         if (module == null) {
-            throw Exception("Model PyTorch tidak tersedia")
+            throw Exception("Model PyTorch Lite tidak tersedia")
         }
 
         // Crop face dari bitmap
@@ -216,7 +220,59 @@ class FaceRecognitionManager(private val context: Context, private val db: Fireb
                 .addOnFailureListener { continuation.resume(false) }
         }
 
-    suspend fun verifyFace(studentId: String, faceFeatures: String): Boolean =
+    /**
+     * Register face with multiple embeddings (average them for better accuracy)
+     */
+    suspend fun registerFaceWithMultipleEmbeddings(studentId: String, embeddings: List<String>): Boolean =
+        suspendCoroutine { continuation ->
+            try {
+                if (embeddings.isEmpty()) {
+                    continuation.resume(false)
+                    return@suspendCoroutine
+                }
+
+                val floatArrays = embeddings.map { base64ToFloatArray(it) }
+                val averagedEmbedding = averageEmbeddings(floatArrays)
+                val normalizedEmbedding = normalizeEmbedding(averagedEmbedding)
+                val averagedBase64 = floatArrayToBase64(normalizedEmbedding)
+
+                val faceData = hashMapOf(
+                    "studentId" to studentId,
+                    "faceEmbedding" to averagedBase64,
+                    "embeddingCount" to embeddings.size,
+                    "lastUpdated" to System.currentTimeMillis(),
+                    "isRegistered" to true
+                )
+
+                db.collection("faceData")
+                    .document(studentId)
+                    .set(faceData)
+                    .addOnSuccessListener { continuation.resume(true) }
+                    .addOnFailureListener { continuation.resume(false) }
+            } catch (e: Exception) {
+                e.printStackTrace()
+                continuation.resume(false)
+            }
+        }
+
+    private fun averageEmbeddings(embeddings: List<FloatArray>): FloatArray {
+        if (embeddings.isEmpty()) return FloatArray(embeddingSize)
+        val result = FloatArray(embeddings[0].size)
+        for (embedding in embeddings) {
+            for (i in embedding.indices) {
+                result[i] += embedding[i]
+            }
+        }
+        val count = embeddings.size.toFloat()
+        for (i in result.indices) {
+            result[i] /= count
+        }
+        return result
+    }
+
+    data class VerifyResult(val isMatch: Boolean, val similarity: Float)
+
+    suspend fun verifyFace(studentId: String, faceFeatures: String): VerifyResult =
         suspendCoroutine { continuation ->
             db.collection("faceData")
                 .document(studentId)
@@ -227,14 +283,14 @@ class FaceRecognitionManager(private val context: Context, private val db: Fireb
                         val similarity = calculateCosineSimilarity(faceFeatures, storedFeatures)
 
                         // Log similarity untuk debugging
-                        android.util.Log.d("FaceRecognition", "Similarity: $similarity")
+                        android.util.Log.d("FaceRecognition", "Similarity: $similarity, Threshold: $threshold")
 
-                        continuation.resume(similarity > threshold)
+                        continuation.resume(VerifyResult(similarity > threshold, similarity))
                     } else {
-                        continuation.resume(false)
+                        continuation.resume(VerifyResult(false, 0f))
                     }
                 }
-                .addOnFailureListener { continuation.resume(false) }
+                .addOnFailureListener { continuation.resume(VerifyResult(false, 0f)) }
         }
 
     /**
